@@ -1,0 +1,10 @@
+{
+  "name": "folder-integrity-monitor",
+  "version": "0.1.0",
+  "description": "Offline SHA-256 file integrity baselines and comparisons",
+  "type": "module",
+  "private": true,
+  "license": "MIT",
+  "engines": { "node": ">=20" },
+  "scripts": { "test": "node --test integrity-check.test.mjs" }
+}
