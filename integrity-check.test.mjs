@@ -29,7 +29,7 @@ test('initial baseline and unchanged comparison', async t => {
   assert.equal(run('init', root, manifest).status, 0);
   const result = run('check', root, manifest, '--json');
   assert.equal(result.status, 0);
-  assert.deepEqual(JSON.parse(result.stdout), { status: 'unchanged', added: [], removed: [], modified: [], skipped: [] });
+  assert.deepEqual(JSON.parse(result.stdout), { status: 'unchanged', added: [], removed: [], modified: [], skipped: [], exclusions: [], excluded: [] });
 });
 
 test('detects nested deletion, new file and same-size content modification', async t => {
@@ -40,7 +40,7 @@ test('detects nested deletion, new file and same-size content modification', asy
   await writeFile(path.join(root, 'with spaces.txt'), 'new');
   const result = run('check', root, manifest, '--json');
   assert.equal(result.status, 1);
-  assert.deepEqual(JSON.parse(result.stdout), { status: 'changed', added: ['with spaces.txt'], removed: ['nested/remove.txt'], modified: ['original.txt'], skipped: [] });
+  assert.deepEqual(JSON.parse(result.stdout), { status: 'changed', added: ['with spaces.txt'], removed: ['nested/remove.txt'], modified: ['original.txt'], skipped: [], exclusions: [], excluded: [] });
 });
 
 test('does not overwrite a baseline or accept one within the monitored folder', async t => {
@@ -56,6 +56,38 @@ test('malformed baseline returns an error', async t => {
   const { root, manifest } = await fixture(t);
   await writeFile(manifest, JSON.stringify({ format: 'folder-integrity-monitor/v1', files: [{ path: '../bad', size: 0, sha256: '0'.repeat(64) }] }));
   assert.equal(run('check', root, manifest).status, 2);
+});
+
+test('saved exclusions consistently omit matching subtrees and future files', async t => {
+  const { root, manifest } = await fixture(t);
+  await mkdir(path.join(root, 'nested-copy'));
+  assert.equal(run('init', root, manifest, '--exclude', 'nested', '--exclude', 'scratch.txt').status, 0);
+  await writeFile(path.join(root, 'nested', 'new.txt'), 'not monitored');
+  await writeFile(path.join(root, 'scratch.txt'), 'not monitored');
+  await writeFile(path.join(root, 'nested-copy', 'visible.txt'), 'monitored');
+  const result = run('check', root, manifest, '--json');
+  assert.equal(result.status, 1);
+  const report = JSON.parse(result.stdout);
+  assert.deepEqual(report.added, ['nested-copy/visible.txt']);
+  assert.deepEqual(report.excluded, ['nested', 'scratch.txt']);
+  assert.deepEqual(report.exclusions, ['nested', 'scratch.txt']);
+});
+
+test('rejects unsafe exclusion paths and check-time scope changes', async t => {
+  const { root, manifest } = await fixture(t);
+  assert.equal(run('init', root, manifest, '--exclude', '../outside').status, 2);
+  assert.equal(run('init', root, manifest, '--exclude', '/absolute').status, 2);
+  assert.equal(run('init', root, manifest).status, 0);
+  assert.equal(run('check', root, manifest, '--exclude', 'nested').status, 2);
+});
+
+test('existing manifests without exclusions remain compatible', async t => {
+  const { root, manifest } = await fixture(t);
+  assert.equal(run('init', root, manifest).status, 0);
+  const data = JSON.parse(await readFile(manifest, 'utf8'));
+  delete data.exclusions;
+  await writeFile(manifest, JSON.stringify(data));
+  assert.equal(run('check', root, manifest).status, 0);
 });
 
 test('reports symlinks without reading their targets', async t => {

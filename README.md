@@ -19,6 +19,16 @@ For machine-readable output (e.g. a scheduled local audit):
 node integrity-check.mjs check ./demo ../baseline.json --json
 ```
 
+### Scope exclusions (v0.2)
+
+Exclude explicitly selected volatile files or folders when creating a *new* baseline. These rules are saved in the manifest and automatically applied to every later comparison, so the comparison scope cannot accidentally change at check time.
+
+```sh
+node integrity-check.mjs init ./demo ../baseline.json --exclude logs --exclude cache/temp.txt
+```
+
+Use case-sensitive, exact relative paths with forward slashes. A rule matches the exact file or a directory and all descendants, never a similarly named sibling. Exclusions can refer to paths not yet present. No wildcard/glob expansion or implicit defaults are used. Excluded files are not protected by the monitor. To change monitoring scope, create a separate trusted baseline rather than editing the old one. Existing manifests without exclusions remain compatible.
+
 Example report after changes:
 
 ```json
@@ -27,7 +37,9 @@ Example report after changes:
   "added": ["notes/new.txt"],
   "removed": ["old.txt"],
   "modified": ["settings.json"],
-  "skipped": []
+  "skipped": [],
+  "exclusions": [],
+  "excluded": []
 }
 ```
 
@@ -59,7 +71,7 @@ Run tests using Node's built-in test runner:
 node --test integrity-check.test.mjs
 ```
 
-Tests exercise unchanged scans, content changes, additions, deletions, manifest validation, overwrite protection and symlink handling (where supported by the operating system).
+Tests exercise unchanged scans, content changes, additions, deletions, manifest validation, overwrite protection, fixed-scope exclusion rules, legacy manifest compatibility and symlink handling (where supported by the operating system).
 
 Contributions are welcome. Please open an issue with reproduction steps or a pull request with tests. Do not include private directory listings or actual baseline manifests in public reports.
 

@@ -7,7 +7,7 @@ import path from 'node:path';
 const USAGE = `Folder Integrity Monitor
 
 Usage:
-  node integrity-check.mjs init  <folder> <manifest.json>
+  node integrity-check.mjs init  <folder> <manifest.json> [--exclude relative/path ...]
   node integrity-check.mjs check <folder> <manifest.json> [--json]
 
 Keep the manifest outside the scanned folder, in a trusted location.
@@ -32,15 +32,32 @@ async function hashFile(filePath) {
   return { size: after.size, sha256: hash.digest('hex') };
 }
 
-async function scan(root) {
+function validateExclusions(values) {
+  if (!Array.isArray(values) || values.length > 1000) throw new Error('Invalid exclusion list.');
+  for (const value of values) {
+    if (typeof value !== 'string' || !value || value.includes('\\') || value.includes('\0') ||
+        /^[a-z]:/i.test(value) || value.split('/').some(p => !p || p === '.' || p === '..')) {
+      throw new Error(`Invalid exclusion: ${JSON.stringify(value)}. Use a relative path with forward slashes.`);
+    }
+  }
+  return [...new Set(values)].sort(comparePaths);
+}
+
+function isExcluded(relative, exclusions) {
+  return exclusions.some(value => relative === value || relative.startsWith(`${value}/`));
+}
+
+async function scan(root, exclusions = []) {
   const files = [];
   const skipped = [];
+  const excluded = [];
   async function walk(directory, prefix = '') {
     const entries = await readdir(directory, { withFileTypes: true });
     entries.sort((a, b) => comparePaths(a.name, b.name));
     for (const entry of entries) {
       const absolute = path.join(directory, entry.name);
       const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (isExcluded(relative, exclusions)) { excluded.push(relative); continue; }
       // Never descend into symlinks, junctions or other non-regular entries.
       const info = await lstat(absolute);
       if (info.isSymbolicLink()) skipped.push(relative);
@@ -52,24 +69,26 @@ async function scan(root) {
   await walk(root);
   files.sort((a, b) => comparePaths(a.path, b.path));
   skipped.sort(comparePaths);
-  return { files, skipped };
+  excluded.sort(comparePaths);
+  return { files, skipped, excluded };
 }
 
 function validateManifest(manifest) {
   if (!manifest || manifest.format !== FORMAT || !Array.isArray(manifest.files)) {
     throw new Error('Invalid or unsupported manifest format.');
   }
+  const exclusions = validateExclusions(manifest.exclusions ?? []);
   const seen = new Set();
   for (const entry of manifest.files) {
     if (!entry || typeof entry.path !== 'string' || entry.path.includes('\0') ||
         entry.path.startsWith('/') || entry.path.split('/').some(p => !p || p === '.' || p === '..') ||
         !Number.isSafeInteger(entry.size) || entry.size < 0 ||
-        typeof entry.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(entry.sha256) || seen.has(entry.path)) {
+        typeof entry.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(entry.sha256) || seen.has(entry.path) || isExcluded(entry.path, exclusions)) {
       throw new Error('Manifest contains malformed or duplicate file entries.');
     }
     seen.add(entry.path);
   }
-  return manifest.files;
+  return { files: manifest.files, exclusions };
 }
 
 function diff(before, after) {
@@ -90,11 +109,17 @@ async function main(args) {
     console.log(USAGE);
     return 0;
   }
-  const [command, folder, manifestArg, flag] = args;
-  if (!['init', 'check'].includes(command) || !folder || !manifestArg || args.length > 4 ||
-      (flag !== undefined && (command !== 'check' || flag !== '--json'))) {
+  const [command, folder, manifestArg, ...flags] = args;
+  if (!['init', 'check'].includes(command) || !folder || !manifestArg) {
     throw new Error(`Invalid arguments.\n\n${USAGE}`);
   }
+  let json = false, exclusions = [];
+  for (let i = 0; i < flags.length; i++) {
+    if (flags[i] === '--exclude' && command === 'init' && i + 1 < flags.length) exclusions.push(flags[++i]);
+    else if (flags[i] === '--json' && command === 'check' && !json) json = true;
+    else throw new Error(`Invalid option: ${flags[i]}.`);
+  }
+  exclusions = validateExclusions(exclusions);
   const root = await realpath(folder);
   if (!(await lstat(root)).isDirectory()) throw new Error('The scan target must be a directory.');
   const requestedManifest = path.resolve(manifestArg);
@@ -103,25 +128,27 @@ async function main(args) {
   if (isInside(root, manifestPath)) throw new Error('The manifest must be outside the scanned folder.');
 
   if (command === 'init') {
-    const result = await scan(root);
-    await writeFile(manifestPath, JSON.stringify({ format: FORMAT, createdAt: new Date().toISOString(), files: result.files }, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+    const result = await scan(root, exclusions);
+    await writeFile(manifestPath, JSON.stringify({ format: FORMAT, createdAt: new Date().toISOString(), exclusions, files: result.files }, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
     console.log(`Baseline saved: ${result.files.length} files.`);
-    if (result.skipped.length) console.log(`Skipped non-regular entries: ${result.skipped.map(JSON.stringify).join(', ')}`);
+    if (result.skipped.length) console.log(`Skipped non-regular entries: ${result.skipped.map(v => JSON.stringify(v)).join(', ')}`);
+    if (exclusions.length) console.log(`Exclusion rules saved: ${exclusions.map(v => JSON.stringify(v)).join(', ')}`);
     return 0;
   }
 
   const actualManifest = await realpath(manifestPath);
   if (isInside(root, actualManifest)) throw new Error('The manifest must be outside the scanned folder.');
   const before = validateManifest(JSON.parse(await readFile(actualManifest, 'utf8')));
-  const current = await scan(root);
-  const changes = diff(before, current.files);
+  const current = await scan(root, before.exclusions);
+  const changes = diff(before.files, current.files);
   const changed = changes.added.length + changes.removed.length + changes.modified.length > 0;
-  const report = { status: changed ? 'changed' : 'unchanged', ...changes, skipped: current.skipped };
-  if (flag === '--json') console.log(JSON.stringify(report, null, 2));
+  const report = { status: changed ? 'changed' : 'unchanged', ...changes, skipped: current.skipped, exclusions: before.exclusions, excluded: current.excluded };
+  if (json) console.log(JSON.stringify(report, null, 2));
   else {
     console.log(changed ? 'Changes detected:' : 'No changes detected.');
     for (const [kind, entries] of Object.entries(changes)) for (const name of entries) console.log(`${kind.toUpperCase()} ${JSON.stringify(name)}`);
-    if (current.skipped.length) console.log(`Skipped non-regular entries: ${current.skipped.map(JSON.stringify).join(', ')}`);
+    if (current.skipped.length) console.log(`Skipped non-regular entries: ${current.skipped.map(v => JSON.stringify(v)).join(', ')}`);
+    if (before.exclusions.length) console.log(`Excluded by saved rules: ${current.excluded.map(v => JSON.stringify(v)).join(', ') || '(none currently present)'}`);
   }
   return changed ? 1 : 0;
 }

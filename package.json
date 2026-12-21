@@ -1,6 +1,6 @@
 {
   "name": "folder-integrity-monitor",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Offline SHA-256 file integrity baselines and comparisons",
   "type": "module",
   "private": true,
